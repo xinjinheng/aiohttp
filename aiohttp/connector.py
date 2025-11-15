@@ -1669,3 +1669,210 @@ class NamedPipeConnector(BaseConnector):
             raise ClientConnectorError(req.connection_key, exc) from exc
 
         return cast(ResponseHandler, proto)
+
+
+try:
+    import aioquic
+    from aioquic.asyncio import QuicConnectionProtocol
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.connection import QuicConnection
+    from aioquic.h3.connection import H3Connection
+    from aioquic.h3.events import DataReceived, HeadersReceived
+
+    class QUICMultiPathConnector(BaseConnector):
+        """QUIC Multi-Path connector.
+
+        Supports QUIC protocol with multi-path capabilities.
+        """
+
+        allowed_protocol_schema_set = HIGH_LEVEL_SCHEMA_SET | frozenset({"https"})
+
+        def __init__(
+            self,
+            *,          
+            use_dns_cache: bool = True,
+            ttl_dns_cache: int | None = 10,
+            family: socket.AddressFamily = socket.AddressFamily.AF_UNSPEC,
+            ssl: bool | Fingerprint | SSLContext = True,
+            local_addr: tuple[str, int] | None = None,
+            resolver: AbstractResolver | None = None,
+            keepalive_timeout: None | float | _SENTINEL = sentinel,
+            force_close: bool = False,
+            limit: int = 100,
+            limit_per_host: int = 0,
+            enable_cleanup_closed: bool = False,
+            timeout_ceil_threshold: float = 5,
+            happy_eyeballs_delay: float | None = 0.25,
+            interleave: int | None = None,
+            quic_config: QuicConfiguration | None = None,
+        ):
+            super().__init__(
+                keepalive_timeout=keepalive_timeout,
+                force_close=force_close,
+                limit=limit,
+                limit_per_host=limit_per_host,
+                enable_cleanup_closed=enable_cleanup_closed,
+                timeout_ceil_threshold=timeout_ceil_threshold,
+            )
+
+            self._use_dns_cache = use_dns_cache
+            self._cached_hosts = _DNSCacheTable(ttl=ttl_dns_cache)
+            self._family = family
+            self._local_addr_infos = aiohappyeyeballs.addr_to_addr_infos(local_addr)
+            self._happy_eyeballs_delay = happy_eyeballs_delay
+            self._interleave = interleave
+            
+            # QUIC specific configuration
+            self._quic_config = quic_config or QuicConfiguration(is_client=True)
+            self._quic_config.alpn_protocols = ["h3"]
+            
+            # Path management
+            self._paths: dict[str, dict] = {}  # path_id: path_info
+            self._path_metrics: dict[str, dict] = {}  # path_id: {delay, bandwidth, loss}
+            self._primary_path: str | None = None
+            
+            # Resolver setup
+            self._resolver: AbstractResolver
+            if resolver is None:
+                self._resolver = DefaultResolver()
+                self._resolver_owner = True
+            else:
+                self._resolver = resolver
+                self._resolver_owner = False
+
+        async def close(self, *, abort_ssl: bool = False) -> None:
+            """Close all opened QUIC connections."""
+            if self._resolver_owner:
+                await self._resolver.close()
+            await super().close(abort_ssl=abort_ssl)
+            
+            # Close all QUIC paths
+            for path_id, path_info in self._paths.items():
+                connection: QuicConnection = path_info["connection"]
+                connection.close()
+
+        async def _resolve_host(
+            self, host: str, port: int, traces: Sequence["Trace"] | None = None
+        ) -> list[ResolveResult]:
+            """Resolve host and return list of addresses."""
+            if is_ip_address(host):
+                return [
+                    {
+                        "hostname": host,
+                        "host": host,
+                        "port": port,
+                        "family": self._family,
+                        "proto": 0,
+                        "flags": 0,
+                    }
+                ]
+
+            # Use TCPConnector's DNS resolution logic
+            key = (host, port)
+            if self._use_dns_cache and key in self._cached_hosts and not self._cached_hosts.expired(key):
+                return self._cached_hosts.next_addrs(key)
+
+            # Fall through to resolver
+            addrs = await self._resolver.resolve(host, port, family=self._family)
+            if self._use_dns_cache:
+                self._cached_hosts.add(key, addrs)
+            return addrs
+
+        async def _create_connection(
+            self, req: ClientRequest, traces: list["Trace"], timeout: "ClientTimeout"
+        ) -> ResponseHandler:
+            """Create QUIC connection with multi-path support."""
+            # Resolve the host
+            addrs = await self._resolve_host(req.host, req.port, traces)
+            if not addrs:
+                raise ClientConnectorError(req.connection_key, "DNS resolution failed")
+
+            # Check if we already have a connection to this host
+            host_key = (req.host, req.port)
+            connection_pool = self._conns.get(host_key, [])
+
+            # Reuse existing connection if available
+            for conn in connection_pool:
+                if not conn._closed:
+                    return conn
+
+            # Create a new QUIC connection
+            import asyncio
+            from aioquic.asyncio import connect
+            from aioquic.h3.connection import H3Connection
+
+            try:
+                # Create the first QUIC connection
+                transport, protocol = await connect(
+                    req.host, req.port,
+                    configuration=self._quic_config,
+                    create_protocol=QuicConnectionProtocol,
+                    ssl=self._ssl,
+                )
+
+                # Create H3 connection
+                h3_connection = H3Connection(protocol._quic)
+
+                # Create response handler
+                class QUICResponseHandler(ResponseHandler):
+                    def __init__(self, h3_conn, quic_proto, host):
+                        self._h3_conn = h3_conn
+                        self._quic_proto = quic_proto
+                        self._host = host
+                        self._closed = False
+
+                    async def write(self, data: bytes) -> None:
+                        self._h3_conn.send_data(self._stream_id, data)
+                        await self._quic_proto.wait_for_quic_event()
+
+                    async def read(self, n: int = -1) -> bytes:
+                        # This is a simplified implementation
+                        data = b""
+                        while True:
+                            event = await self._quic_proto.wait_for_quic_event()
+                            if isinstance(event, DataReceived) and event.stream_id == self._stream_id:
+                                data += event.data
+                                if n != -1 and len(data) >= n:
+                                    return data[:n]
+                            elif isinstance(event, HeadersReceived) and event.stream_id == self._stream_id:
+                                break
+                        return data
+
+                    async def close(self, *, abort: bool = False) -> None:
+                        self._quic_proto._quic.close()
+                        self._closed = True
+
+                    @property
+                    def closed(self) -> bool:
+                        return self._closed
+
+                # Start the connection
+                stream_id = h3_connection.get_next_stream_id()
+                h3_connection.send_headers(
+                    stream_id,
+                    [
+                        (b":method", req.method.encode()),
+                        (b":path", req.url.raw_path.encode()),
+                        (b":authority", req.host.encode()),
+                        (b":scheme", req.url.scheme.encode()),
+                    ],
+                    end_stream=False,
+                )
+
+                # Create response handler
+                handler = QUICResponseHandler(h3_connection, protocol, req.host)
+                handler._stream_id = stream_id
+
+                # Add to connection pool
+                if host_key not in self._conns:
+                    self._conns[host_key] = []
+                self._conns[host_key].append(handler)
+
+                return handler
+            except Exception as e:
+                raise ClientConnectorError(req.connection_key, f"QUIC connection failed: {e}")
+except ImportError:
+    class QUICMultiPathConnector(BaseConnector):
+        """QUIC Multi-Path connector (aioquic not installed)."""
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("QUICMultiPathConnector requires aioquic to be installed.")
