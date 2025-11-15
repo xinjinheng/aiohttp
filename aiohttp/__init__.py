@@ -33,6 +33,7 @@ from .client import (
     NamedPipeConnector,
     NonHttpUrlClientError,
     NonHttpUrlRedirectClientError,
+    QUICMultiPathConnector,
     RedirectClientError,
     RequestInfo,
     ServerConnectionError,
