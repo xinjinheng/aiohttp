@@ -27,6 +27,7 @@ from aiohttp import (
     connector as connector_module,
     web,
 )
+from aiohttp.web import AppRunner, TCPSite
 from aiohttp.abc import ResolveResult
 from aiohttp.client_proto import ResponseHandler
 from aiohttp.client_reqrep import ClientRequestArgs, ConnectionKey
@@ -4544,3 +4545,129 @@ async def test_connect_tunnel_connection_release(
 
     # Clean up to avoid resource warning
     conn.close()
+
+
+async def test_connection_pool_health_check():
+    """Test connection pool health check mechanism."""
+    # Create connector with health check interval
+    conn = aiohttp.TCPConnector(health_check_interval=0.1, keepalive_timeout=0.1)
+    
+    # Create a mock response handler
+    proto = mock.create_autospec(ResponseHandler, spec_set=True, instance=True)
+    proto.is_connected.return_value = True
+    
+    # Add connection to pool
+    key = ConnectionKey("localhost", 80, False, True, None, None, None)
+    conn._conns[key] = deque([(proto, 0.0)])
+    
+    # Wait for health check to run
+    await asyncio.sleep(0.2)
+    
+    # Verify connection was cleaned up
+    assert key not in conn._conns
+    assert conn._stats.stale_connection_count == 1
+    assert conn._stats.health_check_count > 0
+    
+    await conn.close()
+
+
+async def test_connection_pool_timeout_statistics():
+    """Test connection pool timeout statistics collection."""
+    # Create a simple server that responds slowly
+    async def handler(request):
+        await asyncio.sleep(0.5)
+        return web.Response(text="ok")
+    
+    app = web.Application()
+    app.add_routes([web.get("/", handler)])
+    
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "localhost", unused_port())
+    await site.start()
+    
+    # Create connector with short timeout
+    conn = aiohttp.TCPConnector(health_check_interval=0)
+    timeout = ClientTimeout(total=0.1)
+    
+    # Make a request that will timeout
+    try:
+        async with aiohttp.ClientSession(connector=conn, timeout=timeout) as session:
+            await session.get(f"http://localhost:{site._host[1]}")
+    except aiohttp.ClientError:
+        pass
+    
+    # Verify timeout count was incremented
+    assert conn._stats.timeout_count > 0
+    
+    await runner.cleanup()
+    await conn.close()
+
+
+async def test_connection_pool_retry_statistics():
+    """Test connection pool retry statistics collection."""
+    # Create a simple server that returns 503 Service Unavailable
+    async def handler(request):
+        return web.Response(text="Service Unavailable", status=503)
+    
+    app = web.Application()
+    app.add_routes([web.get("/", handler)])
+    
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "localhost", unused_port())
+    await site.start()
+    
+    # Create connector with retry options
+    conn = aiohttp.TCPConnector(health_check_interval=0)
+    retry_options = {
+        'max_retries': 2,
+        'retry_backoff_factor': 0.1,
+        'retry_status_codes': {503}
+    }
+    
+    # Make a request that will be retried
+    try:
+        async with aiohttp.ClientSession(connector=conn, retry_options=retry_options) as session:
+            await session.get(f"http://localhost:{site._host[1]}")
+    except aiohttp.ClientError:
+        pass
+    
+    # Verify retry count was incremented
+    assert conn._stats.retry_count == 2
+    
+    await runner.cleanup()
+    await conn.close()
+
+
+async def test_connection_pool_wait_queue_statistics():
+    """Test connection pool wait queue statistics collection."""
+    # Create connector with limit 1
+    conn = aiohttp.TCPConnector(limit=1, health_check_interval=0)
+    
+    # Create a simple server that responds slowly
+    async def handler(request):
+        await asyncio.sleep(0.2)
+        return web.Response(text="ok")
+    
+    app = web.Application()
+    app.add_routes([web.get("/", handler)])
+    
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "localhost", unused_port())
+    await site.start()
+    
+    # Make two concurrent requests
+    async with aiohttp.ClientSession(connector=conn) as session:
+        task1 = asyncio.create_task(session.get(f"http://localhost:{site._host[1]}"))
+        task2 = asyncio.create_task(session.get(f"http://localhost:{site._host[1]}"))
+        
+        # Wait for both tasks to complete
+        await asyncio.gather(task1, task2)
+    
+    # Verify wait queue length was updated
+    assert conn._stats.max_wait_queue_length >= 1
+    
+    await runner.cleanup()
+    await conn.close()

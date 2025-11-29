@@ -47,6 +47,7 @@ from .client import (
     WSServerHandshakeError,
     request,
 )
+from .retry_client import RetryClient
 from .client_middleware_digest_auth import DigestAuthMiddleware
 from .client_middlewares import ClientHandlerType, ClientMiddlewareType
 from .compression_utils import set_zlib_backend
@@ -135,6 +136,7 @@ __all__: tuple[str, ...] = (
     "ClientSSLError",
     "ClientSession",
     "ClientTimeout",
+    "RetryClient",
     "ClientWebSocketResponse",
     "ClientWSTimeout",
     "ConnectionTimeoutError",
