@@ -285,6 +285,7 @@ class ClientSession:
         fallback_charset_resolver: _CharsetResolver = lambda r, b: "utf-8",
         middlewares: Sequence[ClientMiddlewareType] = (),
         ssl_shutdown_timeout: _SENTINEL | None | float = sentinel,
+        retry_options: Mapping[str, Any] | None = None,
     ) -> None:
         # We initialise _connector to None immediately, as it's referenced in __del__()
         # and could cause issues if an exception occurs during initialisation.
@@ -377,6 +378,15 @@ class ClientSession:
         self._default_proxy_auth = proxy_auth
         self._retry_connection: bool = True
         self._middlewares = middlewares
+
+        # Retry options
+        self._retry_options = {
+            'max_retries': 3,
+            'retry_backoff_factor': 0.5,
+            'retry_status_codes': {500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 429},
+        }
+        if retry_options:
+            self._retry_options.update(retry_options)
 
     def __init_subclass__(cls: type["ClientSession"]) -> None:
         raise TypeError(
@@ -548,6 +558,12 @@ class ClientSession:
         for trace in traces:
             await trace.send_request_start(method, url.update_query(params), headers)
 
+        # Retry setup
+        max_retries = self._retry_options.get('max_retries', 0)
+        retry_backoff_factor = self._retry_options.get('retry_backoff_factor', 0.5)
+        retry_status_codes = self._retry_options.get('retry_status_codes', set())
+        retry_count = 0
+
         timer = tm.timer()
         try:
             with timer:
@@ -660,6 +676,8 @@ class ClientSession:
                                 req, traces=traces, timeout=real_timeout
                             )
                         except asyncio.TimeoutError as exc:
+                            # Increment timeout count
+                            self._connector._stats.increment_timeout_count()
                             raise ConnectionTimeoutError(
                                 f"Connection timeout to host {req.url}"
                             ) from exc
@@ -721,6 +739,21 @@ class ClientSession:
                         if exc.errno is None and isinstance(exc, asyncio.TimeoutError):
                             raise
                         raise ClientOSError(*exc.args) from exc
+
+                    # Check if we need to retry based on response status
+                    if (
+                        resp.status in retry_status_codes
+                        and method in IDEMPOTENT_METHODS
+                        and retry_count < max_retries
+                    ):
+                        retry_count += 1
+                        # Increment retry count
+                        self._connector._stats.increment_retry_count()
+                        resp.close()
+                        # Apply exponential backoff
+                        delay = retry_backoff_factor * (2 ** (retry_count - 1))
+                        await asyncio.sleep(delay)
+                        continue
 
                     # Update cookies from raw headers to preserve duplicates
                     if resp._raw_cookie_headers:

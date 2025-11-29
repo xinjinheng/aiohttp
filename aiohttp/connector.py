@@ -20,6 +20,7 @@ from multidict import CIMultiDict
 
 from . import hdrs, helpers
 from .abc import AbstractResolver, ResolveResult
+from .stats import Stats, get_global_stats
 from .client_exceptions import (
     ClientConnectionError,
     ClientConnectorCertificateError,
@@ -255,6 +256,7 @@ class BaseConnector:
         limit_per_host: int = 0,
         enable_cleanup_closed: bool = False,
         timeout_ceil_threshold: float = 5,
+        health_check_interval: float = 30.0,
     ) -> None:
         if force_close:
             if keepalive_timeout is not None and keepalive_timeout is not sentinel:
@@ -323,6 +325,15 @@ class BaseConnector:
         self._placeholder_future.set_result(None)
         self._cleanup_closed()
 
+        # Health check setup
+        self._health_check_interval = health_check_interval
+        self._health_check_handle: asyncio.TimerHandle | None = None
+        if self._health_check_interval > 0:
+            self._start_health_check()
+
+        # Statistics
+        self._stats: Stats = get_global_stats()
+
     def __del__(self, _warnings: Any = warnings) -> None:
         if self._closed:
             return
@@ -376,6 +387,23 @@ class BaseConnector:
         (host, port, is_ssl) triple.
         """
         return self._limit_per_host
+
+    @property
+    def health_check_interval(self) -> float:
+        """The interval between health checks (in seconds)."""
+        return self._health_check_interval
+
+    @health_check_interval.setter
+    def health_check_interval(self, value: float) -> None:
+        """Set the interval between health checks (in seconds)."""
+        self._health_check_interval = value
+        if self._closed:
+            return
+        if self._health_check_interval > 0:
+            self._start_health_check()
+        elif self._health_check_handle:
+            self._health_check_handle.cancel()
+            self._health_check_handle = None
 
     def _cleanup(self) -> None:
         """Cleanup unused transports."""
@@ -439,6 +467,52 @@ class BaseConnector:
                 timeout_ceil_threshold=self._timeout_ceil_threshold,
             )
 
+    def _start_health_check(self) -> None:
+        """Start the health check task to periodically clean stale connections."""
+        if self._health_check_handle:
+            self._health_check_handle.cancel()
+        self._health_check_handle = helpers.weakref_handle(
+            self,
+            "_clean_stale_connections",
+            self._health_check_interval,
+            self._loop,
+            timeout_ceil_threshold=self._timeout_ceil_threshold,
+        )
+
+    def _clean_stale_connections(self) -> None:
+        """Clean up stale connections from the pool."""
+        if self._closed or self._health_check_interval <= 0:
+            return
+
+        now = monotonic()
+        closed_count = 0
+
+        for key, conns in list(self._conns.items()):
+            alive: deque[tuple[ResponseHandler, float]] = deque()
+            for proto, use_time in conns:
+                if proto.is_connected() and now - use_time <= self._keepalive_timeout:
+                    alive.append((proto, use_time))
+                else:
+                    # Connection is stale, close it
+                    transport = proto.transport
+                    proto.close()
+                    if key.is_ssl and not self._cleanup_closed_disabled:
+                        self._cleanup_closed_transports.append(transport)
+                    closed_count += 1
+            if alive:
+                self._conns[key] = alive
+            else:
+                del self._conns[key]
+
+        # Update statistics
+        self._stats.increment_health_check_count()
+        if closed_count > 0:
+            self._stats.increment_stale_connection_count(closed_count)
+            client_logger.debug(f"Cleaned up {closed_count} stale connections")
+
+        # Schedule next health check
+        self._start_health_check()
+
     async def close(self, *, abort_ssl: bool = False) -> None:
         """Close all opened transports.
 
@@ -446,6 +520,11 @@ class BaseConnector:
                          without performing the shutdown handshake. This provides
                          faster cleanup at the cost of less graceful disconnection.
         """
+        # Stop health check task
+        if self._health_check_handle:
+            self._health_check_handle.cancel()
+            self._health_check_handle = None
+
         waiters = self._close_immediately(abort_ssl=abort_ssl)
         if waiters:
             results = await asyncio.gather(*waiters, return_exceptions=True)
@@ -599,6 +678,7 @@ class BaseConnector:
         # on cancellation.
         self._acquired.remove(placeholder)
         self._acquired.add(proto)
+        self._stats.add_active_connection()
         if self._limit_per_host:
             acquired_per_host = self._acquired_per_host[key]
             acquired_per_host.remove(placeholder)
@@ -627,6 +707,8 @@ class BaseConnector:
                 keyed_waiters.move_to_end(fut, last=False)
 
             try:
+                # Update wait queue length
+                self._stats.update_wait_queue_length(len(keyed_waiters))
                 # Traces happen in the try block to ensure that the
                 # the waiter is still cleaned up if an exception is raised.
                 if traces:
@@ -637,9 +719,9 @@ class BaseConnector:
                     for trace in traces:
                         await trace.send_connection_queued_end()
             finally:
-                # pop the waiter from the queue if its still
-                # there and not already removed by _release_waiter
+                # Update wait queue length after removing the waiter
                 keyed_waiters.pop(fut, None)
+                self._stats.update_wait_queue_length(len(keyed_waiters))
                 if not self._waiters.get(key, True):
                     del self._waiters[key]
 
@@ -722,6 +804,7 @@ class BaseConnector:
             return
 
         self._acquired.discard(proto)
+        self._stats.remove_active_connection()
         if self._limit_per_host and (conns := self._acquired_per_host.get(key)):
             conns.discard(proto)
             if not conns:

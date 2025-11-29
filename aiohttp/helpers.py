@@ -64,7 +64,7 @@ else:
         dataclasses.dataclass, frozen=True, slots=True
     )
 
-__all__ = ("BasicAuth", "ChainMapProxy", "ETag", "frozen_dataclass_decorator", "reify")
+__all__ = ("BasicAuth", "ChainMapProxy", "ETag", "frozen_dataclass_decorator", "reify", "TimeoutManager")
 
 COOKIE_MAX_LENGTH = 4096
 
@@ -498,6 +498,80 @@ def is_ip_address(host: str | None) -> bool:
         return False
     # For a host to be an ipv4 address, it must be all numeric.
     # The host must contain a colon to be an IPv6 address.
+
+
+class TimeoutManager:
+    """Manages timeouts for connection, read, and write phases.
+
+    Provides a unified interface for setting and resetting timeouts across
+    different stages of an HTTP request/response cycle.
+    """
+
+    def __init__(self, timeout: "ClientTimeout"):
+        self._timeout = timeout
+        self._current_timeout = None
+        self._task = None
+        self._loop = asyncio.get_event_loop()
+
+    async def start(self, phase: str) -> None:
+        """Start the timeout for the specified phase.
+
+        :param phase: The phase to start the timeout for.
+            Can be 'connection', 'read', or 'write'.
+        """
+        timeout = self._get_timeout_for_phase(phase)
+        if timeout is None or timeout <= 0:
+            return
+
+        if self._task is not None:
+            self._task.cancel()
+
+        self._current_timeout = phase
+        self._task = self._loop.create_task(self._timeout_task(timeout))
+
+    def reset(self, phase: str) -> None:
+        """Reset the timeout for the specified phase.
+
+        :param phase: The phase to reset the timeout for.
+            Can be 'connection', 'read', or 'write'.
+        """
+        if self._current_timeout != phase:
+            return
+
+        timeout = self._get_timeout_for_phase(phase)
+        if timeout is None or timeout <= 0:
+            return
+
+        if self._task is not None:
+            self._task.cancel()
+
+        self._task = self._loop.create_task(self._timeout_task(timeout))
+
+    def cancel(self) -> None:
+        """Cancel the current timeout task."""
+        if self._task is not None:
+            self._task.cancel()
+            self._task = None
+        self._current_timeout = None
+
+    def _get_timeout_for_phase(self, phase: str) -> float | None:
+        """Get the timeout value for the specified phase."""
+        if phase == "connection":
+            return self._timeout.connect
+        elif phase == "read":
+            return self._timeout.read
+        elif phase == "write":
+            return self._timeout.write
+        else:
+            raise ValueError(f"Unknown phase: {phase}")
+
+    async def _timeout_task(self, timeout: float) -> None:
+        """Task that waits for the timeout and raises TimeoutError."""
+        try:
+            await asyncio.sleep(timeout)
+            raise asyncio.TimeoutError(f"{self._current_timeout} timeout after {timeout}s")
+        except asyncio.CancelledError:
+            pass
     return ":" in host or host.replace(".", "").isdigit()
 
 
